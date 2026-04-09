@@ -1,0 +1,39 @@
+{
+	"name": "obsidian-sync-turso",
+	"version": "0.1.0",
+	"description": "Sync Obsidian notes with Turso database.",
+	"main": "main.js",
+	"scripts": {
+		"dev": "node esbuild.config.mjs",
+		"build": "tsc -noEmit && node esbuild.config.mjs production",
+		"typecheck": "tsc -noEmit",
+		"lint": "biome check src/",
+		"lint:fix": "biome check src/ --write",
+		"format": "biome format src/",
+		"format:fix": "biome format src/ --write"
+	},
+	"keywords": [
+		"obsidian",
+		"turso",
+		"sync"
+	],
+	"author": "Antigravity",
+	"license": "MIT",
+	"devDependencies": {
+		"@biomejs/biome": "^2.4.10",
+		"@types/node": "^20.0.0",
+		"builtin-modules": "^5.0.0",
+		"esbuild": "^0.20.0",
+		"obsidian": "latest",
+		"tslib": "^2.6.0",
+		"typescript": "^5.0.0"
+	},
+	"dependencies": {
+		"@libsql/client": "latest"
+	},
+	"pnpm": {
+		"onlyBuiltDependencies": [
+			"esbuild"
+		]
+	}
+}
