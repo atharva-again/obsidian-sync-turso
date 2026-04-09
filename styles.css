@@ -1,0 +1,32 @@
+.turso-sync-status-bar {
+	cursor: pointer;
+}
+
+.turso-sync-idle {
+	color: var(--text-muted);
+}
+
+.turso-sync-syncing {
+	color: var(--text-accent);
+	animation: turso-sync-pulse 2s infinite;
+}
+
+.turso-sync-offline {
+	color: var(--text-faint);
+}
+
+.turso-sync-error {
+	color: var(--text-error);
+}
+
+@keyframes turso-sync-pulse {
+	0% {
+		opacity: 1;
+	}
+	50% {
+		opacity: 0.5;
+	}
+	100% {
+		opacity: 1;
+	}
+}

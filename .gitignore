@@ -1,0 +1,39 @@
+# Dependencies
+node_modules/
+
+# Build output
+dist/
+main.js
+main.js.map
+
+# OS
+.DS_Store
+Thumbs.db
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+
+# Environment
+.env
+.env.local
+
+# Logs
+*.log
+npm-debug.log*
+
+# pnpm
+.pnpm-store/
+pnpm-debug.log*
+
+# Turbo
+.turbo/
+
+# Biome
+biome.json
+!biome.json
+
+# Sisyphus
+.sisyphus/
