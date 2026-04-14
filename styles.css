@@ -19,6 +19,31 @@
 	color: var(--text-error);
 }
 
+.turso-sync-button-loading,
+.turso-sync-button-active {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.5rem;
+}
+
+.turso-sync-button-active {
+	color: var(--text-success);
+	border-color: color-mix(in srgb, var(--text-success) 35%, transparent);
+	background-color: color-mix(in srgb, var(--text-success) 12%, transparent);
+}
+
+.turso-sync-spinner {
+	display: inline-block;
+	width: 0.8rem;
+	height: 0.8rem;
+	margin-right: 0.5rem;
+	border: 2px solid color-mix(in srgb, var(--text-muted) 35%, transparent);
+	border-top-color: var(--interactive-accent);
+	border-radius: 999px;
+	animation: turso-sync-spin 0.8s linear infinite;
+	vertical-align: text-bottom;
+}
+
 @keyframes turso-sync-pulse {
 	0% {
 		opacity: 1;
@@ -28,5 +53,14 @@
 	}
 	100% {
 		opacity: 1;
+	}
+}
+
+@keyframes turso-sync-spin {
+	from {
+		transform: rotate(0deg);
+	}
+	to {
+		transform: rotate(360deg);
 	}
 }

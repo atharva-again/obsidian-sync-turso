@@ -4,14 +4,16 @@ export interface ObsidianSyncTursoSettings {
 	apiToken: string;
 	databaseUrl: string;
 	excludedFolders: string[];
-	syncInterval: number;
+	lastSyncCount: number;
+	lastSyncedAt: number | null;
 }
 
 export const DEFAULT_SETTINGS: ObsidianSyncTursoSettings = {
 	apiToken: '',
 	databaseUrl: '',
 	excludedFolders: [],
-	syncInterval: 30,
+	lastSyncCount: 0,
+	lastSyncedAt: null,
 };
 
 export async function loadSettings(plugin: Plugin): Promise<ObsidianSyncTursoSettings> {
