@@ -1,7 +1,7 @@
 {
 	"id": "obsidian-sync-turso",
 	"name": "Turso Sync",
-	"version": "0.1.0",
+	"version": "0.1.0-beta.1",
 	"minAppVersion": "1.0.0",
 	"description": "Sync Obsidian across devices using Turso.",
 	"author": "Atharva Verma",
