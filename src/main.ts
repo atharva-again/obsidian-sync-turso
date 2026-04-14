@@ -11,45 +11,98 @@ type PendingFileAction = {
 };
 
 export type SyncStatus = 'idle' | 'syncing' | 'offline' | 'error';
+type SyncSessionState = 'inactive' | 'initial-sync' | 'active';
 
 export default class TursoSyncPlugin extends Plugin {
 	statusBarItemEl!: HTMLElement;
 	settings!: ObsidianSyncTursoSettings;
+	tursoClient!: TursoClient;
 	private isOnline = navigator.onLine;
 	private syncStatus: SyncStatus = navigator.onLine ? 'idle' : 'offline';
-	private readonly tursoClient = new TursoClient();
-	private readonly syncEngine = new SyncEngine(this.tursoClient);
+	private syncEngine: SyncEngine | null = null;
 	private attachmentSync: AttachmentSync | null = null;
 	private readonly pendingFileActions = new Map<string, PendingFileAction>();
 	private readonly pendingRenames = new Map<string, string>();
+	private readonly syncStateListeners = new Set<() => void>();
 	private flushTimer: ReturnType<typeof setTimeout> | null = null;
 	private readonly debounceMs = 300;
+	private _syncController: AbortController | null = null;
+	private syncEnabled = false;
+	private syncSessionState: SyncSessionState = 'inactive';
+
+	get lastSyncCount(): number {
+		return this.settings.lastSyncCount;
+	}
+
+	get lastSyncedAt(): number | null {
+		return this.settings.lastSyncedAt;
+	}
+
+	get isSyncing(): boolean {
+		return this._syncController !== null;
+	}
+
+	get hasStartedSync(): boolean {
+		return this.syncEnabled;
+	}
+
+	get isInitialSyncing(): boolean {
+		return this.syncSessionState === 'initial-sync';
+	}
+
+	get isSyncActive(): boolean {
+		return this.syncSessionState === 'active';
+	}
+
+	onSyncStateChange(listener: () => void): () => void {
+		this.syncStateListeners.add(listener);
+		return () => {
+			this.syncStateListeners.delete(listener);
+		};
+	}
+
+	private notifySyncStateChange(): void {
+		for (const listener of this.syncStateListeners) {
+			listener();
+		}
+	}
+
+	stopSync(): void {
+		this.syncEnabled = false;
+		this.syncSessionState = 'inactive';
+		this.clearFlushTimer();
+		this.pendingFileActions.clear();
+		this.pendingRenames.clear();
+		if (this._syncController) {
+			this._syncController.abort();
+			this._syncController = null;
+		}
+		this.tursoClient.close();
+		this.syncEngine = null;
+		this.setSyncStatus('idle');
+		this.notifySyncStateChange();
+		new Notice('Turso Sync: Sync stopped');
+	}
+
+	private resetSyncSession(): void {
+		this.syncEnabled = false;
+		this.syncSessionState = 'inactive';
+		this.clearFlushTimer();
+		this.pendingFileActions.clear();
+		this.pendingRenames.clear();
+		this.tursoClient.close();
+		this.syncEngine = null;
+	}
 
 	async onload() {
 		console.log('Loading Turso Sync plugin');
 
+		this.tursoClient = new TursoClient();
+
 		this.settings = await loadSettings(this);
-		if (this.settings.databaseUrl) {
-			this.tursoClient.connect({
-				localDbPath: `${this.manifest.dir}/turso-local.db`,
-				syncUrl: this.settings.databaseUrl,
-				authToken: this.settings.apiToken || undefined,
-				syncIntervalSeconds: Math.max(1, this.settings.syncInterval) * 60,
-			});
-
-			await this.reconcileOnStartup();
-
-			this.attachmentSync = new AttachmentSync(this.tursoClient);
-			this.attachmentSync.registerVaultAttachmentWatchers(this);
-		}
 
 		this.statusBarItemEl = this.addStatusBarItem();
 		this.statusBarItemEl.addClass('turso-sync-status-bar');
-		this.statusBarItemEl.onClickEvent(() => {
-			if (this.syncStatus !== 'syncing') {
-				void this.manualSync();
-			}
-		});
 		this.updateStatusBar();
 
 		window.addEventListener('online', this.onOnline);
@@ -136,15 +189,23 @@ export default class TursoSyncPlugin extends Plugin {
 		await saveSettings(this, this.settings);
 	}
 
+	private isExcludedPath(path: string): boolean {
+		return path === '.obsidian' || path.startsWith('.obsidian/');
+	}
+
 	private isNoteFile(file: TFile): boolean {
-		return file.extension.toLowerCase() === 'md';
+		return file.extension.toLowerCase() === 'md' && !this.isExcludedPath(file.path);
 	}
 
 	private isNotePath(path: string): boolean {
-		return path.toLowerCase().endsWith('.md');
+		return path.toLowerCase().endsWith('.md') && !this.isExcludedPath(path);
 	}
 
 	private recordRename(oldPath: string, newPath: string): void {
+		if (!this.syncEnabled) {
+			return;
+		}
+
 		if (oldPath === newPath) {
 			return;
 		}
@@ -166,6 +227,10 @@ export default class TursoSyncPlugin extends Plugin {
 	}
 
 	private recordFileAction(path: string, action: PendingFileAction['action'], file?: TFile): void {
+		if (!this.syncEnabled) {
+			return;
+		}
+
 		const existing = this.pendingFileActions.get(path);
 
 		if (!existing) {
@@ -200,6 +265,10 @@ export default class TursoSyncPlugin extends Plugin {
 	}
 
 	private scheduleFlush(): void {
+		if (!this.syncEnabled) {
+			return;
+		}
+
 		this.clearFlushTimer();
 		this.flushTimer = setTimeout(() => {
 			void this.flushPendingChanges();
@@ -216,6 +285,10 @@ export default class TursoSyncPlugin extends Plugin {
 	}
 
 	private async flushPendingChanges(): Promise<void> {
+		if (!this.syncEnabled || !this.syncEngine || this._syncController) {
+			return;
+		}
+
 		if (!this.isOnline) {
 			console.log('[Turso Sync] Offline, skipping sync flush');
 			return;
@@ -289,8 +362,80 @@ export default class TursoSyncPlugin extends Plugin {
 		this.setSyncStatus(hasError ? 'error' : 'idle');
 	}
 
-	private async reconcileOnStartup(): Promise<void> {
-		await this.manualSync();
+	async startSync(): Promise<void> {
+		let startupFailed = false;
+
+		if (!this.settings.databaseUrl || !this.settings.apiToken) {
+			new Notice('Turso Sync: Please configure database URL and API token');
+			return;
+		}
+
+		if (this.isSyncing) {
+			new Notice('Turso Sync: Already syncing');
+			return;
+		}
+
+		this.syncEnabled = true;
+		this.syncSessionState = 'initial-sync';
+		this.pendingFileActions.clear();
+		this.pendingRenames.clear();
+		this.notifySyncStateChange();
+
+		try {
+			await this.saveSettings();
+		} catch (error) {
+			this.resetSyncSession();
+			this.setSyncStatus(this.isOnline ? 'error' : 'offline');
+			this.notifySyncStateChange();
+			new Notice('Turso Sync: Failed to save settings before starting sync');
+			throw error;
+		}
+
+		const syncController = new AbortController();
+		this._syncController = syncController;
+		this.setSyncStatus('syncing');
+
+		try {
+			this.tursoClient.connect({
+				url: this.settings.databaseUrl,
+				authToken: this.settings.apiToken,
+			});
+			this.syncEngine = new SyncEngine(this.tursoClient);
+
+			if (!this.attachmentSync) {
+				this.attachmentSync = new AttachmentSync(this.tursoClient);
+				this.attachmentSync.registerVaultAttachmentWatchers(this);
+			}
+
+			const initialSyncCompleted = await this.runFullSync(syncController);
+			if (
+				initialSyncCompleted &&
+				this._syncController === syncController &&
+				!syncController.signal.aborted
+			) {
+				this.syncSessionState = 'active';
+			} else if (this._syncController === syncController && !syncController.signal.aborted) {
+				this.resetSyncSession();
+			}
+		} catch (error) {
+			if (this._syncController === syncController && !syncController.signal.aborted) {
+				startupFailed = true;
+				this.resetSyncSession();
+				this.setSyncStatus(this.isOnline ? 'error' : 'offline');
+			}
+			throw error;
+		} finally {
+			if (this._syncController === syncController) {
+				this._syncController = null;
+				if (this.syncEnabled && this.attachmentSync) {
+					await this.attachmentSync.flushPendingAttachmentActions(this);
+				}
+				if (!startupFailed) {
+					this.setSyncStatus(this.isOnline ? 'idle' : 'offline');
+				}
+			}
+			this.notifySyncStateChange();
+		}
 	}
 
 	async manualSync(): Promise<void> {
@@ -299,13 +444,51 @@ export default class TursoSyncPlugin extends Plugin {
 			return;
 		}
 
-		this.setSyncStatus('syncing');
+		if (!this.syncEnabled || !this.syncEngine) {
+			new Notice('Turso Sync: Click Start Sync first');
+			return;
+		}
 
-		const vaultNotes = this.app.vault.getMarkdownFiles().map((file) => ({
-			file,
-			path: file.path,
-			mtime: file.stat.mtime,
-		}));
+		if (this._syncController) {
+			new Notice('Turso Sync: Already syncing');
+			return;
+		}
+
+		const syncController = new AbortController();
+		this._syncController = syncController;
+		this.setSyncStatus('syncing');
+		try {
+			await this.runFullSync(syncController);
+		} finally {
+			if (this._syncController === syncController) {
+				this._syncController = null;
+				if (this.syncEnabled && this.attachmentSync) {
+					await this.attachmentSync.flushPendingAttachmentActions(this);
+				}
+				this.setSyncStatus(this.isOnline ? 'idle' : 'offline');
+			}
+			this.notifySyncStateChange();
+		}
+	}
+
+	private async runFullSync(syncController: AbortController): Promise<boolean> {
+		if (!this.isOnline) {
+			new Notice('Turso Sync: Cannot sync while offline');
+			return false;
+		}
+		if (!this.syncEngine) {
+			new Notice('Turso Sync: Click Start Sync first');
+			return false;
+		}
+
+		const vaultNotes = this.app.vault
+			.getMarkdownFiles()
+			.filter((file) => !this.isExcludedPath(file.path))
+			.map((file) => ({
+				file,
+				path: file.path,
+				mtime: file.stat.mtime,
+			}));
 
 		const snapshots = await Promise.all(
 			vaultNotes.map(async (note) => ({
@@ -316,36 +499,80 @@ export default class TursoSyncPlugin extends Plugin {
 		);
 
 		try {
-			const result = await this.syncEngine.reconcile(snapshots);
+			const noteResult = await this.syncEngine.reconcile(snapshots);
+
+			if (syncController.signal.aborted) {
+				return false;
+			}
+
+			if (!this.attachmentSync) {
+				throw new Error('Attachment sync is not initialized');
+			}
+
+			const attachmentResult = await this.attachmentSync.reconcileVaultAttachments(
+				this,
+				syncController.signal,
+			);
+
+			if (syncController.signal.aborted) {
+				return false;
+			}
+
+			const noteChangeCount = noteResult.uploadedMissing.length + noteResult.deletedOrphaned.length;
+			const attachmentChangeCount =
+				attachmentResult.uploadedMissing.length +
+				attachmentResult.updatedExisting.length +
+				attachmentResult.deletedOrphaned.length;
+			const divergenceCount = noteResult.diverged.length;
+
 			console.log('[Turso Sync] Manual sync completed', {
-				uploadedMissingInDb: result.uploadedMissing.length,
-				deletedMissingInVault: result.deletedOrphaned.length,
-				divergedContent: result.diverged.length,
-				uploadedPaths: result.uploadedMissing,
-				deletedPaths: result.deletedOrphaned,
-				divergedPaths: result.diverged,
+				uploadedMissingInDb: noteResult.uploadedMissing.length,
+				deletedMissingInVault: noteResult.deletedOrphaned.length,
+				divergedContent: noteResult.diverged.length,
+				uploadedPaths: noteResult.uploadedMissing,
+				deletedPaths: noteResult.deletedOrphaned,
+				divergedPaths: noteResult.diverged,
+				attachmentUploadedMissing: attachmentResult.uploadedMissing.length,
+				attachmentUpdatedExisting: attachmentResult.updatedExisting.length,
+				attachmentDeletedMissingInVault: attachmentResult.deletedOrphaned.length,
+				attachmentUploadedPaths: attachmentResult.uploadedMissing,
+				attachmentUpdatedPaths: attachmentResult.updatedExisting,
+				attachmentDeletedPaths: attachmentResult.deletedOrphaned,
 			});
 
-			if (result.diverged.length > 0) {
+			if (noteResult.diverged.length > 0) {
 				console.warn('[Turso Sync] Content divergence detected during manual sync', {
-					paths: result.diverged,
+					paths: noteResult.diverged,
 				});
 			}
 
-			this.setSyncStatus('idle');
-			new Notice('Turso Sync: Manual sync completed');
+			this.settings.lastSyncCount = noteChangeCount + attachmentChangeCount;
+			this.settings.lastSyncedAt = Date.now();
+			await this.saveSettings();
+			this.notifySyncStateChange();
+			new Notice(
+				`Turso Sync: Synced ${this.settings.lastSyncCount} items (${noteChangeCount} notes, ${attachmentChangeCount} attachments)${
+					divergenceCount > 0 ? `, ${divergenceCount} note conflicts detected` : ''
+				}`,
+			);
+			return true;
 		} catch (error) {
+			if (syncController.signal.aborted) {
+				return false;
+			}
 			console.error('[Turso Sync] Manual sync failed', { error });
 			this.setSyncStatus('error');
-			new Notice('Turso Sync: Manual sync failed. See console for details.');
+			new Notice('Turso Sync: Sync failed. See console for details.');
 			throw error;
 		}
 	}
 
 	private onOnline = () => {
 		this.isOnline = true;
-		this.setSyncStatus('idle');
-		void this.flushPendingChanges();
+		this.setSyncStatus(this._syncController ? 'syncing' : 'idle');
+		if (this.syncEnabled) {
+			void this.flushPendingChanges();
+		}
 	};
 
 	private onOffline = () => {
@@ -359,6 +586,7 @@ export default class TursoSyncPlugin extends Plugin {
 		}
 		this.syncStatus = status;
 		this.updateStatusBar();
+		this.notifySyncStateChange();
 	}
 
 	private updateStatusBar() {
