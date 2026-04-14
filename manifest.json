@@ -3,8 +3,9 @@
 	"name": "Turso Sync",
 	"version": "0.1.0",
 	"minAppVersion": "1.0.0",
-	"description": "Sync Obsidian notes with Turso database.",
-	"author": "Antigravity",
-	"authorUrl": "https://google.com",
+	"description": "Sync Obsidian across devices using Turso.",
+	"author": "Atharva Verma",
+	"authorUrl": "https://github.com/atharva-again",
+	"repoUrl": "https://github.com/atharva-again/obsidian-sync-turso",
 	"isDesktopOnly": false
 }
